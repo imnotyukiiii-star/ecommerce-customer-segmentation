@@ -216,3 +216,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local transaction workbook and reproducible analysis artifacts
+/data/raw/
+/data/processed/
+/run/
+/.verify/

@@ -1,152 +1,46 @@
-# E-commerce Customer Segmentation and Marketing Strategy Analysis
+# E-commerce customer segmentation & CRM strategy
 
-## Project Overview
+**Business question** · Which customers should receive a manual retention review, and which audiences are large enough for a measurable CRM pilot?
 
-This project analyzes customer purchasing behavior from the UCI Online Retail dataset. The goal is to clean transaction data, explore sales patterns, segment customers using RFM analysis and K-Means clustering, and translate the results into practical marketing recommendations.
+**397,884** cleaned line items · **18,532** invoices · **4,338** customers · **£8.91m** observed sales
 
-The project is designed as a portfolio project for business analyst, marketing analyst, data analyst, operations, and consulting internship applications.
+This portfolio case study uses Python, pandas and scikit-learn to turn historical transactions into customer audiences, test how sensitive those audiences are to modelling choices, and define a controlled win-back pilot.
 
-## Business Problem
+## What the analysis found
 
-An online retailer wants to understand which customers are most valuable, which customers may become loyal buyers, and which customers may need reactivation. By segmenting customers based on purchase recency, frequency, and monetary value, the business can create more targeted and cost-effective marketing strategies.
+| Evidence | Business use |
+| --- | --- |
+| **13 customers (0.3%) accounted for 18.6% of observed sales** under standardized raw RFM. The same high-value label covered **720 customers** under log-RFM. | Use the 13-customer list for manual account review. Treat segment size and sales concentration as sensitive to feature scaling. |
+| In a 60-day holdout, the raw-RFM high-frequency and potential-loyal groups contained **21 and 5** eligible customers. Under log-RFM, the equivalent groups contained **590 and 1,001**. | Use log-RFM as the candidate for a CRM pilot with broader audiences. Keep the raw model as a benchmark and exception list. |
+| The log-RFM high-value and long-inactive groups recorded **84.7%** and **27.9%** observed purchase rates. The other two groups fell between them. | Test a reminder for eligible long-inactive customers against a randomized holdout. Use observed purchase rates for planning and campaign assignments to estimate incremental lift. |
 
-## Dataset Description
+![Observed 60-day purchase rates and 95% Wilson intervals for raw and log RFM](outputs/figures/holdout_purchase_rates.png)
 
-The dataset is the UCI Online Retail dataset, which contains transactional records for a UK-based online retailer from December 1, 2010 to December 9, 2011.
+## From data to decision
 
-Columns used:
+1. **Audit the transaction scope.** Apply an ordered cleaning waterfall and reconcile line items, unique invoices, customers and sales. Calculate observed sales in GBP using quantity × unit price after exclusions.
+2. **Build and test customer segments.** Construct recency, distinct invoice frequency and observed spend. Compare standardized raw RFM with standardized log1p RFM across **k = 2–8** using inertia, silhouette, cluster size and adjusted Rand index across seeds.
+3. **Evaluate against later behaviour.** Freeze customer memberships using purchases before **11 October 2011**. Observe purchase and sales outcomes from **11 October to 9 December 2011**, with 95% Wilson intervals for purchase rates.
+4. **Design a measurable action.** Specify customer eligibility, randomized assignment, return-purchase rate, incremental contribution and unsubscribe guardrails for a CRM pilot.
 
-- `InvoiceNo`: Invoice number for each transaction
-- `StockCode`: Product code
-- `Description`: Product description
-- `Quantity`: Number of units purchased
-- `InvoiceDate`: Date and time of the invoice
-- `UnitPrice`: Price per unit
-- `CustomerID`: Customer identifier
-- `Country`: Customer country
+[Business report](reports/business_report.md) · [CRM experiment plan](reports/experiment_plan.md) · [Jupyter walkthrough](notebooks/ecommerce_customer_segmentation.ipynb) · [Evidence tables](outputs/tables)
 
-After cleaning, the dataset contains 397,884 transaction rows, 18,532 orders, 4,338 customers, and $8,911,407.90 in revenue.
+## Reproduce locally
 
-Source: [UCI Machine Learning Repository - Online Retail](https://archive.ics.uci.edu/dataset/352/online+retail)
-
-## Tools Used
-
-- Python
-- pandas
-- numpy
-- matplotlib
-- scikit-learn
-- Jupyter Notebook
-
-## Project Structure
-
-```text
-.
-|-- README.md
-|-- data
-|   |-- raw
-|   |   `-- Online Retail.xlsx
-|   `-- processed
-|       |-- online_retail_cleaned.csv
-|       |-- rfm_segments.csv
-|       `-- segment_summary.csv
-|-- notebooks
-|   `-- ecommerce_customer_segmentation.ipynb
-|-- outputs
-|   `-- figures
-|       |-- active_customers_by_month.png
-|       |-- kmeans_elbow_plot.png
-|       |-- monthly_revenue_trend.png
-|       |-- order_value_distribution.png
-|       |-- top_10_countries_by_revenue.png
-|       `-- top_10_products_by_revenue.png
-|-- reports
-|   |-- business_report.md
-|   `-- executive_summary.md
-|-- requirements.txt
-`-- scripts
-    `-- customer_segmentation_analysis.py
-```
-
-## Methodology
-
-1. Load the UCI Online Retail dataset from `data/raw/Online Retail.xlsx`.
-2. Clean the data by removing missing customer IDs, cancelled orders, non-positive quantities, and non-positive prices.
-3. Create a `Revenue` column using `Quantity * UnitPrice`.
-4. Conduct exploratory data analysis using revenue, customers, countries, products, and order values.
-5. Build RFM features:
-   - Recency: days since the customer's latest purchase
-   - Frequency: number of unique invoices
-   - Monetary: total customer spending
-6. Standardize RFM features.
-7. Test K-Means values from 2 to 8 and review the elbow plot.
-8. Use 4 clusters and assign business-friendly segment names.
-9. Develop marketing recommendations for each segment.
-
-## Key Findings
-
-- Total cleaned revenue is $8.91M across 18,532 orders and 4,338 customers.
-- Revenue peaks in November 2011, which suggests a strong late-year sales period.
-- The United Kingdom contributes 82.0% of cleaned revenue, making it the dominant market.
-- The top 10 countries contribute 96.9% of revenue, showing strong geographic concentration.
-- Average order value is $480.87, while median order value is $303.04, meaning larger orders pull the average upward.
-- The top product by revenue is `PAPER CRAFT , LITTLE BIRDIE`.
-- The top 10 products contribute 9.9% of revenue, so product revenue is less concentrated than country revenue.
-
-## Customer Segments
-
-| Segment | Customers | Avg Recency | Avg Frequency | Avg Monetary | Revenue Share |
-|---|---:|---:|---:|---:|---:|
-| Low-Value or One-Time Buyers | 3,052 | 43.9 | 3.7 | $1,350.14 | 46.2% |
-| Potential Loyal Customers | 211 | 15.7 | 22.0 | $12,453.23 | 29.5% |
-| High-Value Loyal Customers | 13 | 7.4 | 82.5 | $127,338.31 | 18.6% |
-| At-Risk Customers | 1,062 | 248.6 | 1.6 | $478.11 | 5.7% |
-
-## Business Recommendations
-
-- **High-Value Loyal Customers**: Protect this small but very valuable group with loyalty rewards, early access, and personalized recommendations.
-- **Potential Loyal Customers**: Encourage repeat purchases with bundles, product recommendations, and targeted campaigns.
-- **At-Risk Customers**: Use win-back emails, limited-time discounts, and reminders based on past purchases.
-- **Low-Value or One-Time Buyers**: Use low-cost lifecycle campaigns and cross-sell messages. This group is large, so small improvements in repeat purchase behavior could matter, but expensive discounts should be used carefully.
-
-## What I Learned
-
-This project helped me practice a complete analytics workflow:
-
-- Turning raw transaction data into clean analysis-ready data
-- Creating exploratory charts for business interpretation
-- Building RFM customer features
-- Applying K-Means clustering in a practical marketing context
-- Interpreting segment quality using both customer count and revenue contribution
-- Translating data outputs into clear business recommendations
-- Organizing an analytics project for a professional portfolio
-
-## How to Run the Project
-
-1. Install the required Python packages:
+With Python 3.12, run from the repository root.
 
 ```bash
-pip install -r requirements.txt
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python -m unittest discover -s tests -v
+python scripts/customer_segmentation_analysis.py --output-root run
 ```
 
-2. Make sure the dataset is saved at:
+The script downloads the [UCI Online Retail workbook](https://doi.org/10.24432/C5BW33) on first use. Use `--input "/path/to/Online Retail.xlsx"` to run with a local copy. The command writes charts to `run/outputs/figures/` and tables to `run/data/processed/`, including aggregate results and customer-level assignments for both four-cluster models. The notebook displays published aggregate results. Install Jupyter separately if using it locally.
 
-```text
-data/raw/Online Retail.xlsx
-```
+The dataset represents one UK retailer and includes positive sales from customers with known identifiers. Cancelled invoices and non-positive quantities or prices are excluded. Customer margins, marketing costs and campaign assignments are unavailable.
 
-3. Run the full analysis script:
+## 中文项目摘要
 
-```bash
-python scripts/customer_segmentation_analysis.py
-```
-
-4. Review the outputs:
-
-- Cleaned data: `data/processed/online_retail_cleaned.csv`
-- Customer segments: `data/processed/rfm_segments.csv`
-- Segment summary: `data/processed/segment_summary.csv`
-- Charts: `outputs/figures`
-- Business report: `reports/business_report.md`
-- Executive summary: `reports/executive_summary.md`
-- Notebook: `notebooks/ecommerce_customer_segmentation.ipynb`
+基于 39.8 万条英国电商交易明细，对比原始 RFM 与对数 RFM 的 K-Means 分群结果，使用 60 天时间留出检验各客群后续购买行为。原始分群适合识别少数高价值客户，对数分群可为 CRM 试点提供规模更大的候选客群。项目同时提出了针对长期未购客群的随机对照试验，以复购率和增量贡献评估召回效果。
