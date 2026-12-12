@@ -1,0 +1,7 @@
+Step,RowsRemoved,RowsRemaining
+Input rows,0,541909
+Missing customer ID,135080,406829
+Cancelled invoice,8905,397924
+Invalid or non-positive quantity,0,397924
+Invalid or non-positive unit price,40,397884
+Missing invoice number or invalid invoice date,0,397884
