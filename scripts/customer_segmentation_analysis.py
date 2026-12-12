@@ -2,79 +2,96 @@
 E-commerce Customer Segmentation and Marketing Strategy Analysis
 
 This script downloads the UCI Online Retail dataset, cleans the data,
-creates exploratory charts, builds RFM customer segments with K-Means,
-and saves portfolio-ready outputs.
+builds and evaluates RFM customer segments, and exports the supporting evidence.
 """
 
-import os
-import zipfile
+import argparse
+from io import BytesIO
 from pathlib import Path
-from urllib.request import urlretrieve
+from tempfile import NamedTemporaryFile
+from urllib.request import urlopen
+from zipfile import ZipFile
 
-os.environ.setdefault("MPLCONFIGDIR", str(Path(".mplconfig").resolve()))
+import matplotlib
+
+matplotlib.use("Agg")
 
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from sklearn.cluster import KMeans
+from sklearn.metrics import adjusted_rand_score, silhouette_score
 from sklearn.preprocessing import StandardScaler
+from threadpoolctl import threadpool_limits
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-RAW_DIR = PROJECT_ROOT / "data" / "raw"
-PROCESSED_DIR = PROJECT_ROOT / "data" / "processed"
-FIGURES_DIR = PROJECT_ROOT / "outputs" / "figures"
-REPORTS_DIR = PROJECT_ROOT / "reports"
-
+DEFAULT_INPUT = PROJECT_ROOT / "data" / "raw" / "Online Retail.xlsx"
 DATA_URL = "https://archive.ics.uci.edu/static/public/352/online+retail.zip"
-ZIP_PATH = RAW_DIR / "online_retail.zip"
-EXCEL_PATH = RAW_DIR / "Online Retail.xlsx"
-CLEANED_PATH = PROCESSED_DIR / "online_retail_cleaned.csv"
-RFM_PATH = PROCESSED_DIR / "rfm_segments.csv"
-SEGMENT_SUMMARY_PATH = PROCESSED_DIR / "segment_summary.csv"
+RFM_COLUMNS = ["Recency", "Frequency", "Monetary"]
+INPUT_COLUMNS = [
+    "InvoiceNo", "Description", "Quantity", "InvoiceDate",
+    "UnitPrice", "CustomerID", "Country",
+]
+SEED = 42
+BASELINE_K = 4
+HOLDOUT_DAYS = 60
+VIP = "High-value frequent buyers"
+PROMISING = "Potential loyal buyers"
+LAPSED = "Long-inactive buyers"
+CORE = "Core buyers"
 
 
-def prepare_folders():
-    """Create all folders needed by the project."""
-    for folder in [RAW_DIR, PROCESSED_DIR, FIGURES_DIR, REPORTS_DIR]:
-        folder.mkdir(parents=True, exist_ok=True)
+def download_dataset(destination):
+    """Read the workbook from the UCI archive and cache it locally."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with urlopen(DATA_URL, timeout=60) as response:
+        with ZipFile(BytesIO(response.read())) as archive:
+            workbook = archive.read("Online Retail.xlsx")
+    with NamedTemporaryFile(dir=destination.parent, delete=False) as handle:
+        temporary = Path(handle.name)
+        try:
+            handle.write(workbook)
+            handle.close()
+            temporary.replace(destination)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
-def download_dataset():
-    """Download and unzip the UCI Online Retail dataset if it is not present."""
-    if EXCEL_PATH.exists():
-        print("Dataset already exists in data/raw.")
-        return
+def clean_data(raw):
+    """Apply mutually exclusive exclusions in order and return an audit trail."""
+    missing = set(INPUT_COLUMNS).difference(raw.columns)
+    if missing:
+        raise ValueError(f"Missing input columns: {', '.join(sorted(missing))}")
 
-    print("Downloading UCI Online Retail dataset...")
-    urlretrieve(DATA_URL, ZIP_PATH)
+    cleaned = raw.copy()
+    audit = [{"Step": "Input rows", "RowsRemoved": 0, "RowsRemaining": len(cleaned)}]
 
-    with zipfile.ZipFile(ZIP_PATH, "r") as zip_ref:
-        zip_ref.extractall(RAW_DIR)
-
-    print("Dataset downloaded and extracted.")
-
-
-def load_raw_data():
-    """Load the raw Excel file."""
-    return pd.read_excel(EXCEL_PATH)
-
-
-def clean_data(df):
-    """Clean transactions and create the Revenue field."""
-    cleaned = df.copy()
-
-    cleaned = cleaned.dropna(subset=["CustomerID"])
-    cleaned = cleaned[cleaned["Quantity"] > 0]
-    cleaned = cleaned[cleaned["UnitPrice"] > 0]
-    cleaned = cleaned[~cleaned["InvoiceNo"].astype(str).str.startswith("C")]
+    # Effective masks are reindexed after each step, so rows are counted once.
+    rules = [
+        ("Missing customer ID", raw["CustomerID"].isna()),
+        ("Cancelled invoice", raw["InvoiceNo"].astype("string").str.upper().str.startswith("C", na=False)),
+        ("Invalid or non-positive quantity", ~raw["Quantity"].gt(0)),
+        ("Invalid or non-positive unit price", ~raw["UnitPrice"].gt(0)),
+        ("Missing invoice number or invalid invoice date",
+         raw["InvoiceNo"].isna() | pd.to_datetime(raw["InvoiceDate"], errors="coerce").isna()),
+    ]
+    for step, excluded in rules:
+        previous_rows = len(cleaned)
+        cleaned = cleaned.loc[~excluded.reindex(cleaned.index)].copy()
+        audit.append({
+            "Step": step,
+            "RowsRemoved": previous_rows - len(cleaned),
+            "RowsRemaining": len(cleaned),
+        })
+    if cleaned.empty:
+        raise ValueError("No transactions remain after cleaning.")
 
     cleaned["InvoiceDate"] = pd.to_datetime(cleaned["InvoiceDate"])
+    cleaned["InvoiceNo"] = cleaned["InvoiceNo"].astype(str)
     cleaned["CustomerID"] = cleaned["CustomerID"].astype(int).astype(str)
     cleaned["Revenue"] = cleaned["Quantity"] * cleaned["UnitPrice"]
-
-    cleaned.to_csv(CLEANED_PATH, index=False)
-    return cleaned
+    return cleaned, pd.DataFrame(audit)
 
 
 def save_chart(path):
@@ -84,17 +101,17 @@ def save_chart(path):
     plt.close()
 
 
-def create_eda_charts(df):
+def create_eda_charts(df, figures_dir):
     """Create the exploratory charts required for the portfolio project."""
     monthly_revenue = (
         df.set_index("InvoiceDate")
-        .resample("M")["Revenue"]
+        .resample("ME")["Revenue"]
         .sum()
         .reset_index()
     )
     monthly_customers = (
         df.set_index("InvoiceDate")
-        .resample("M")["CustomerID"]
+        .resample("ME")["CustomerID"]
         .nunique()
         .reset_index(name="ActiveCustomers")
     )
@@ -108,32 +125,32 @@ def create_eda_charts(df):
     plt.plot(monthly_revenue["InvoiceDate"], monthly_revenue["Revenue"], marker="o", color="#1f77b4")
     plt.title("Monthly Revenue Trend")
     plt.xlabel("Month")
-    plt.ylabel("Revenue")
+    plt.ylabel("Observed sales (£)")
     plt.xticks(rotation=45)
-    save_chart(FIGURES_DIR / "monthly_revenue_trend.png")
+    save_chart(figures_dir / "monthly_revenue_trend.png")
 
     plt.figure(figsize=(10, 5))
     country_revenue.sort_values().plot(kind="barh", color="#2ca02c")
     plt.title("Top 10 Countries by Revenue")
-    plt.xlabel("Revenue")
+    plt.xlabel("Observed sales (£)")
     plt.ylabel("Country")
-    save_chart(FIGURES_DIR / "top_10_countries_by_revenue.png")
+    save_chart(figures_dir / "top_10_countries_by_revenue.png")
 
     plt.figure(figsize=(10, 6))
     product_revenue.sort_values().plot(kind="barh", color="#ff7f0e")
     plt.title("Top 10 Products by Revenue")
-    plt.xlabel("Revenue")
+    plt.xlabel("Observed sales (£)")
     plt.ylabel("Product")
-    save_chart(FIGURES_DIR / "top_10_products_by_revenue.png")
+    save_chart(figures_dir / "top_10_products_by_revenue.png")
 
     plt.figure(figsize=(9, 5))
     order_values[order_values <= order_values.quantile(0.99)].plot(
         kind="hist", bins=40, color="#9467bd", edgecolor="white"
     )
     plt.title("Distribution of Order Value")
-    plt.xlabel("Order Value")
+    plt.xlabel("Order value (£), up to the 99th percentile")
     plt.ylabel("Number of Orders")
-    save_chart(FIGURES_DIR / "order_value_distribution.png")
+    save_chart(figures_dir / "order_value_distribution.png")
 
     plt.figure(figsize=(10, 5))
     plt.plot(
@@ -146,217 +163,280 @@ def create_eda_charts(df):
     plt.xlabel("Month")
     plt.ylabel("Number of Active Customers")
     plt.xticks(rotation=45)
-    save_chart(FIGURES_DIR / "active_customers_by_month.png")
+    save_chart(figures_dir / "active_customers_by_month.png")
 
-    return monthly_revenue, monthly_customers, order_values
-
-
-def build_rfm_segments(df):
-    """Create RFM features, test k values, and assign customer segments."""
-    snapshot_date = df["InvoiceDate"].max() + pd.Timedelta(days=1)
-
-    rfm = df.groupby("CustomerID").agg(
-        Recency=("InvoiceDate", lambda x: (snapshot_date - x.max()).days),
+def rfm_features(transactions, as_of):
+    """Build customer features using invoices strictly before the snapshot."""
+    history = transactions.loc[transactions["InvoiceDate"] < as_of]
+    if history.empty:
+        raise ValueError("The snapshot has no transaction history.")
+    return history.groupby("CustomerID").agg(
+        Recency=("InvoiceDate", lambda dates: (as_of - dates.max().normalize()).days),
         Frequency=("InvoiceNo", "nunique"),
         Monetary=("Revenue", "sum"),
     )
 
-    scaler = StandardScaler()
-    rfm_scaled = scaler.fit_transform(rfm[["Recency", "Frequency", "Monetary"]])
 
-    inertias = []
-    k_values = range(2, 9)
-    for k in k_values:
-        model = KMeans(n_clusters=k, random_state=42, n_init=10)
-        model.fit(rfm_scaled)
-        inertias.append(model.inertia_)
+def model_features(rfm, log_transform=False):
+    values = rfm[RFM_COLUMNS]
+    if log_transform:
+        values = np.log1p(values)
+    return StandardScaler().fit_transform(values)
 
-    plt.figure(figsize=(8, 5))
-    plt.plot(list(k_values), inertias, marker="o", color="#1f77b4")
-    plt.title("K-Means Elbow Plot")
-    plt.xlabel("Number of Clusters")
-    plt.ylabel("Inertia")
-    plt.xticks(list(k_values))
-    save_chart(FIGURES_DIR / "kmeans_elbow_plot.png")
 
-    best_k = 4
-    final_model = KMeans(n_clusters=best_k, random_state=42, n_init=10)
-    rfm["Cluster"] = final_model.fit_predict(rfm_scaled)
+def fit_model(features, k, seed=SEED):
+    # Small tabular workloads can be slower with large BLAS/OpenMP thread pools.
+    with threadpool_limits(limits=1):
+        return KMeans(n_clusters=k, random_state=seed, n_init=10).fit(features)
 
-    segment_names = create_segment_names(rfm)
-    rfm["Segment"] = rfm["Cluster"].map(segment_names)
 
-    total_revenue = rfm["Monetary"].sum()
-    summary = (
-        rfm.groupby("Segment")
-        .agg(
-            Customers=("Monetary", "size"),
-            AvgRecency=("Recency", "mean"),
-            AvgFrequency=("Frequency", "mean"),
-            AvgMonetary=("Monetary", "mean"),
-            TotalRevenue=("Monetary", "sum"),
-        )
-        .reset_index()
+def segment_names(rfm, labels):
+    """Label the four baseline clusters from their original RFM profiles."""
+    profiles = rfm.groupby(labels)[RFM_COLUMNS].mean()
+    if len(profiles) != BASELINE_K:
+        raise ValueError("Four distinct customer clusters are required.")
+    value_rank = (
+        profiles["Frequency"].rank()
+        + profiles["Monetary"].rank()
+        + profiles["Recency"].rank(ascending=False)
     )
-    summary["RevenuePct"] = summary["TotalRevenue"] / total_revenue
-    summary = summary.sort_values("TotalRevenue", ascending=False)
+    vip = value_rank.idxmax()
+    remaining = profiles.drop(vip)
+    lapsed = remaining["Recency"].idxmax()
+    remaining = remaining.drop(lapsed)
+    core = remaining["Monetary"].idxmin()
+    promising = remaining.drop(core).index[0]
+    return {vip: VIP, lapsed: LAPSED, core: CORE, promising: PROMISING}
 
-    rfm.reset_index().to_csv(RFM_PATH, index=False)
-    summary.to_csv(SEGMENT_SUMMARY_PATH, index=False)
 
-    return rfm, summary
+def segment_customers(rfm, log_transform=False):
+    model = fit_model(model_features(rfm, log_transform), BASELINE_K)
+    names = segment_names(rfm, model.labels_)
+    return rfm.assign(Cluster=model.labels_, Segment=pd.Series(model.labels_, index=rfm.index).map(names))
 
 
-def create_segment_names(rfm):
-    """Label clusters using simple business rules based on RFM averages."""
-    cluster_stats = rfm.groupby("Cluster").agg(
-        Recency=("Recency", "mean"),
-        Frequency=("Frequency", "mean"),
-        Monetary=("Monetary", "mean"),
+def compare_models(rfm, baseline):
+    """Compare cluster separation, seed stability and concentration sensitivity."""
+    diagnostics = []
+    vip_sensitivity = []
+    reference_vip = baseline["Segment"].eq(VIP).to_numpy()
+    for name, log_transform in (("Raw RFM", False), ("Log RFM", True)):
+        features = model_features(rfm, log_transform)
+        for k in range(2, min(8, len(rfm) - 1) + 1):
+            model = fit_model(features, k)
+            labels = model.labels_
+            counts = np.unique(labels, return_counts=True)[1]
+            if len(counts) != k:
+                continue
+            alternate = [fit_model(features, k, seed).labels_ for seed in (7, 21, 84, 105)]
+            with threadpool_limits(limits=1):
+                silhouette = silhouette_score(features, labels)
+            diagnostics.append({
+                "Features": name,
+                "K": k,
+                "Inertia": model.inertia_,
+                "Silhouette": silhouette,
+                "MeanSeedARI": np.mean([adjusted_rand_score(labels, other) for other in alternate]),
+                "MinSeedARI": min(adjusted_rand_score(labels, other) for other in alternate),
+                "SmallestClusterCustomers": counts.min(),
+            })
+            if k == BASELINE_K:
+                names = segment_names(rfm, labels)
+                is_vip = np.array([names[label] == VIP for label in labels])
+                vip_sensitivity.append({
+                    "Features": name,
+                    "VIPCustomers": is_vip.sum(),
+                    "VIPCustomerShare": is_vip.mean(),
+                    "VIPSalesShare": rfm.loc[is_vip, "Monetary"].sum() / rfm["Monetary"].sum(),
+                    "VIPOverlapWithBaseline": (is_vip & reference_vip).sum() / (is_vip | reference_vip).sum(),
+                })
+    return pd.DataFrame(diagnostics), pd.DataFrame(vip_sensitivity)
+
+
+def summarize_segments(segments):
+    summary = segments.groupby("Segment").agg(
+        Customers=("Monetary", "size"),
+        AvgRecency=("Recency", "mean"),
+        AvgFrequency=("Frequency", "mean"),
+        AvgMonetary=("Monetary", "mean"),
+        TotalRevenue=("Monetary", "sum"),
     )
+    summary["CustomerPct"] = summary["Customers"] / summary["Customers"].sum()
+    summary["RevenuePct"] = summary["TotalRevenue"] / summary["TotalRevenue"].sum()
+    return summary.sort_values("TotalRevenue", ascending=False)
 
-    labels = {}
-    scoring = cluster_stats.copy()
-    scoring["ValueScore"] = (
-        scoring["Frequency"].rank(ascending=True)
-        + scoring["Monetary"].rank(ascending=True)
-        + scoring["Recency"].rank(ascending=False)
+
+def evaluate_holdout(transactions, end, days=HOLDOUT_DAYS, log_transform=False):
+    """Freeze audiences before the evaluation window and observe later purchases."""
+    start = end - pd.Timedelta(days=days)
+    prior = rfm_features(transactions, start)
+    if start <= transactions["InvoiceDate"].min().normalize() or len(prior) < BASELINE_K:
+        raise ValueError("The holdout requires history with at least four known customers.")
+
+    assigned = segment_customers(prior, log_transform)
+    future = transactions.loc[
+        transactions["InvoiceDate"].ge(start) & transactions["InvoiceDate"].lt(end)
+    ]
+    future_sales = future.groupby("CustomerID")["Revenue"].sum()
+    outcomes = assigned.assign(
+        Purchased=assigned.index.isin(future_sales.index),
+        FutureSales=assigned.index.map(future_sales).fillna(0),
     )
-
-    high_value_cluster = scoring["ValueScore"].idxmax()
-    labels[high_value_cluster] = "High-Value Loyal Customers"
-
-    remaining = [cluster for cluster in scoring.index if cluster not in labels]
-    at_risk_cluster = scoring.loc[remaining, "Recency"].idxmax()
-    labels[at_risk_cluster] = "At-Risk Customers"
-
-    remaining = [cluster for cluster in scoring.index if cluster not in labels]
-    low_value_cluster = scoring.loc[remaining, "Monetary"].idxmin()
-    labels[low_value_cluster] = "Low-Value or One-Time Buyers"
-
-    for cluster in cluster_stats.index:
-        if cluster not in labels:
-            labels[cluster] = "Potential Loyal Customers"
-
-    return labels
-
-
-def write_business_report(df, segment_summary):
-    """Write a short Markdown business report with findings and recommendations."""
-    total_revenue = df["Revenue"].sum()
-    total_customers = df["CustomerID"].nunique()
-    total_orders = df["InvoiceNo"].nunique()
-    date_min = df["InvoiceDate"].min().date()
-    date_max = df["InvoiceDate"].max().date()
-    country_revenue = df.groupby("Country")["Revenue"].sum().sort_values(ascending=False)
-    product_revenue = df.groupby("Description")["Revenue"].sum().sort_values(ascending=False)
-    top_country = country_revenue.index[0]
-    top_country_pct = country_revenue.iloc[0] / total_revenue
-    top_product = product_revenue.index[0]
-    top_10_product_pct = product_revenue.head(10).sum() / total_revenue
-    order_values = df.groupby("InvoiceNo")["Revenue"].sum()
-
-    monthly = df.copy()
-    monthly["Month"] = monthly["InvoiceDate"].dt.to_period("M").astype(str)
-    monthly_revenue = monthly.groupby("Month")["Revenue"].sum()
-    monthly_customers = monthly.groupby("Month")["CustomerID"].nunique()
-    peak_revenue_month = monthly_revenue.idxmax()
-    peak_customer_month = monthly_customers.idxmax()
-
-    segment_rows = []
-    for _, row in segment_summary.iterrows():
-        segment_rows.append(
-            f"| {row['Segment']} | {int(row['Customers']):,} | "
-            f"{row['AvgRecency']:.1f} | {row['AvgFrequency']:.1f} | "
-            f"${row['AvgMonetary']:,.2f} | ${row['TotalRevenue']:,.2f} | "
-            f"{row['RevenuePct']:.1%} |"
-        )
-
-    report = f"""# Business Report: E-commerce Customer Segmentation
-
-## Executive Summary
-
-- The cleaned dataset covers {date_min} to {date_max} and contains {total_orders:,} orders from {total_customers:,} customers.
-- Total revenue after cleaning is ${total_revenue:,.2f}.
-- Revenue is highly concentrated in {top_country}, which contributes {top_country_pct:.1%} of cleaned revenue.
-- Revenue and active customers both peak in {peak_revenue_month}, showing a strong late-year sales period.
-- RFM segmentation separates customers into four groups with different retention and marketing priorities.
-
-## Key EDA Findings
-
-- Average order value is ${order_values.mean():,.2f}, while the median order value is ${order_values.median():,.2f}. This means larger orders pull the average upward.
-- The top revenue market is {top_country}; the top 10 countries together contribute {country_revenue.head(10).sum() / total_revenue:.1%} of revenue.
-- The top product by revenue is "{top_product}".
-- The top 10 products contribute {top_10_product_pct:.1%} of revenue, so revenue is less concentrated by product than by country.
-- Active customers peak in {peak_customer_month}, with {monthly_customers.max():,} active customers.
-
-## Segment Summary
-
-| Segment | Customers | Avg Recency | Avg Frequency | Avg Monetary | Total Revenue | Revenue % |
-|---|---:|---:|---:|---:|---:|---:|
-{chr(10).join(segment_rows)}
-
-## Recommendations
-
-### High-Value Loyal Customers
-These customers have the strongest combined recency, frequency, and monetary behavior. They are a small group but contribute a large amount per customer. The business should protect this group with loyalty rewards, early access to new products, and personalized offers.
-
-### Potential Loyal Customers
-These customers purchase recently and frequently, but they are not the highest-value group. Marketing should encourage repeat purchases through product recommendations, bundles, and targeted email campaigns.
-
-### At-Risk Customers
-These customers have not purchased recently. The business should use win-back campaigns, limited-time discounts, and reminders based on previous purchase categories.
-
-### Low-Value or One-Time Buyers
-This is the largest customer group. Even though total revenue is meaningful because the group is large, average frequency and spending are lower than stronger segments. The business should use low-cost lifecycle marketing, welcome campaigns, and cross-sell messages, while avoiding expensive retention offers.
-
-## Limitations
-
-The dataset covers one online retailer and does not include marketing cost, profit margin, website traffic, or customer demographics. As a result, recommendations focus on transaction behavior rather than full customer lifetime value.
-"""
-    (REPORTS_DIR / "business_report.md").write_text(report, encoding="utf-8")
+    result = outcomes.groupby("Segment").agg(
+        Customers=("Purchased", "size"),
+        Buyers=("Purchased", "sum"),
+        ObservedSalesGBP=("FutureSales", "sum"),
+    )
+    result["PurchaseRate"] = result["Buyers"] / result["Customers"]
+    result["SalesPerCustomerGBP"] = result["ObservedSalesGBP"] / result["Customers"]
+    # Wilson intervals keep small groups visibly uncertain, including 0% / 100%.
+    n = result["Customers"]
+    p = result["PurchaseRate"]
+    z = 1.95996398454
+    midpoint = (p + z**2 / (2 * n)) / (1 + z**2 / n)
+    half_width = z * np.sqrt(p * (1 - p) / n + z**2 / (4 * n**2)) / (1 + z**2 / n)
+    result["PurchaseRateLower95"] = (midpoint - half_width).clip(lower=0)
+    result["PurchaseRateUpper95"] = (midpoint + half_width).clip(upper=1)
+    return start, result.sort_values("PurchaseRate", ascending=False)
 
 
-def write_executive_summary(df, segment_summary):
-    """Write a slide-style executive summary with real project results."""
-    total_revenue = df["Revenue"].sum()
-    total_customers = df["CustomerID"].nunique()
-    total_orders = df["InvoiceNo"].nunique()
-    country_revenue = df.groupby("Country")["Revenue"].sum().sort_values(ascending=False)
-    top_country = country_revenue.index[0]
-    top_country_pct = country_revenue.iloc[0] / total_revenue
-    monthly = df.copy()
-    monthly["Month"] = monthly["InvoiceDate"].dt.to_period("M").astype(str)
-    peak_month = monthly.groupby("Month")["Revenue"].sum().idxmax()
-    high_value = segment_summary[segment_summary["Segment"] == "High-Value Loyal Customers"].iloc[0]
-    at_risk = segment_summary[segment_summary["Segment"] == "At-Risk Customers"].iloc[0]
+def plot_model_diagnostics(diagnostics, figures_dir):
+    fig, axes = plt.subplots(1, 3, figsize=(12, 3.8))
+    for name, rows in diagnostics.groupby("Features", sort=False):
+        for ax, column, label in zip(
+            axes, ["Inertia", "Silhouette", "MeanSeedARI"],
+            ["Inertia (compare within scale)", "Silhouette", "Mean seed agreement (ARI)"],
+        ):
+            ax.plot(rows["K"], rows[column], marker="o", label=name)
+            ax.set(xlabel="Number of clusters", ylabel=label, xticks=rows["K"])
+            ax.axvline(BASELINE_K, color="#94a3b8", linestyle=":", linewidth=1)
+    axes[0].legend(frameon=False)
+    fig.suptitle("RFM model diagnostics")
+    save_chart(figures_dir / "model_diagnostics.png")
 
-    summary = f"""# Slide-Style Executive Summary
+    raw = diagnostics.loc[diagnostics["Features"].eq("Raw RFM")]
+    fig, ax = plt.subplots(figsize=(7.6, 4))
+    ax.plot(raw["K"], raw["Inertia"], marker="o", color="#186a65")
+    ax.axvline(BASELINE_K, color="#94a3b8", linestyle=":", linewidth=1)
+    ax.set(xlabel="Number of clusters", ylabel="Inertia", xticks=raw["K"])
+    ax.set_title("K-Means elbow for standardized raw RFM")
+    save_chart(figures_dir / "kmeans_elbow_plot.png")
 
-- Cleaned {len(df):,} transaction rows, representing {total_orders:,} orders, {total_customers:,} customers, and ${total_revenue:,.2f} in revenue.
-- Revenue is concentrated in {top_country}, which contributes {top_country_pct:.1%} of cleaned revenue.
-- Monthly revenue peaks in {peak_month}, indicating a strong late-year sales period.
-- High-value loyal customers are a small segment of {int(high_value['Customers']):,} customers but contribute {high_value['RevenuePct']:.1%} of revenue.
-- At-risk customers represent {int(at_risk['Customers']):,} customers and should be targeted with win-back campaigns before using larger discounts.
-"""
-    (REPORTS_DIR / "executive_summary.md").write_text(summary, encoding="utf-8")
+
+def plot_segment_shares(summary, figures_dir):
+    fig, ax = plt.subplots(figsize=(8.6, 3.4))
+    positions = np.arange(len(summary))
+    for offset, column, label, color in [
+        (-0.17, "CustomerPct", "Share of customers", "#8ca8c7"),
+        (0.17, "RevenuePct", "Share of observed sales", "#186a65"),
+    ]:
+        bars = ax.barh(positions + offset, 100 * summary[column], height=0.30, label=label, color=color)
+        ax.bar_label(bars, fmt="%.1f%%", padding=4, fontsize=9)
+    max_share = 100 * summary[["CustomerPct", "RevenuePct"]].to_numpy().max()
+    ax.set(yticks=positions, yticklabels=summary.index, xlim=(0, max_share + 13))
+    ax.invert_yaxis()
+    ax.legend(frameon=False, loc="lower right")
+    ax.spines[["top", "right"]].set_visible(False)
+    fig.suptitle("Customer mix and observed sales contribution")
+    save_chart(figures_dir / "segment_contribution.png")
+
+
+def plot_holdout(holdout, figures_dir):
+    fig, axes = plt.subplots(1, 2, figsize=(11.7, 3.8), sharex=True, sharey=True)
+    labels = [VIP, PROMISING, CORE, LAPSED]
+    for ax, method in zip(axes, ["Raw RFM", "Log RFM"]):
+        rows = holdout.loc[holdout["Features"].eq(method)].reindex(labels)
+        rates = rows["PurchaseRate"].to_numpy()
+        error = np.vstack([
+            rates - rows["PurchaseRateLower95"].to_numpy(),
+            rows["PurchaseRateUpper95"].to_numpy() - rates,
+        ])
+        y = np.arange(len(rows))
+        ax.errorbar(100 * rates, y, xerr=100 * error.clip(min=0), fmt="o",
+                    color="#186a65", capsize=4)
+        for pos, row in enumerate(rows.itertuples()):
+            ax.annotate(f"{row.PurchaseRate:.1%} · n={row.Customers:,}",
+                        (100 * row.PurchaseRate, pos), xytext=(0, 9),
+                        textcoords="offset points", ha="center", fontsize=8)
+        ax.set(title=method, xlabel="60-day purchase rate (%)", yticks=y,
+               yticklabels=labels, xlim=(-3, 106), ylim=(3.5, -0.6))
+        ax.grid(axis="x", alpha=0.25)
+        ax.spines[["top", "right"]].set_visible(False)
+    fig.suptitle("Observed purchase rates after the snapshot (95% Wilson intervals)")
+    save_chart(figures_dir / "holdout_purchase_rates.png")
+
+
+def reconcile(transactions, audit, segments, summary):
+    """Check each grain before exporting results."""
+    assert audit.iloc[0]["RowsRemaining"] - audit["RowsRemoved"].sum() == len(transactions)
+    assert len(segments) == transactions["CustomerID"].nunique() == summary["Customers"].sum()
+    assert np.isclose(summary["TotalRevenue"].sum(), transactions["Revenue"].sum(), rtol=0, atol=0.01)
+    assert np.isclose(summary["RevenuePct"].sum(), 1)
+
+
+def run(input_path, output_root):
+    """Run the analysis and export data, charts and a quantitative snapshot."""
+    if not input_path.exists():
+        if input_path != DEFAULT_INPUT:
+            raise FileNotFoundError(input_path)
+        download_dataset(input_path)
+
+    data_dir = output_root / "data" / "processed"
+    figures_dir = output_root / "outputs" / "figures"
+    for folder in (data_dir, figures_dir):
+        folder.mkdir(parents=True, exist_ok=True)
+
+    raw = pd.read_excel(input_path)
+    cleaned, audit = clean_data(raw)
+    end = cleaned["InvoiceDate"].max().normalize() + pd.Timedelta(days=1)
+    features = rfm_features(cleaned, end)
+    segments = segment_customers(features)
+    summary = summarize_segments(segments)
+    log_segments = segment_customers(features, log_transform=True)
+    log_summary = summarize_segments(log_segments)
+    diagnostics, sensitivity = compare_models(features, segments)
+    start, raw_holdout = evaluate_holdout(cleaned, end)
+    _, log_holdout = evaluate_holdout(cleaned, end, log_transform=True)
+    holdout = pd.concat(
+        [raw_holdout.assign(Features="Raw RFM"), log_holdout.assign(Features="Log RFM")]
+    )
+    reconcile(cleaned, audit, segments, summary)
+    reconcile(cleaned, audit, log_segments, log_summary)
+
+    output_tables = {
+        "online_retail_cleaned": cleaned,
+        "cleaning_audit": audit,
+        "rfm_segments": segments.reset_index(),
+        "segment_summary": summary.reset_index(),
+        "rfm_segments_log": log_segments.reset_index(),
+        "segment_summary_log": log_summary.reset_index(),
+        "model_diagnostics": diagnostics,
+        "vip_sensitivity": sensitivity,
+        "holdout_summary": holdout.reset_index(),
+    }
+    for name, table in output_tables.items():
+        table.to_csv(data_dir / f"{name}.csv", index=False)
+
+    create_eda_charts(cleaned, figures_dir)
+    plot_model_diagnostics(diagnostics, figures_dir)
+    plot_segment_shares(summary, figures_dir)
+    plot_holdout(holdout, figures_dir)
+
+    print(f"{len(cleaned):,} line items | {cleaned['InvoiceNo'].nunique():,} invoices | "
+          f"{len(segments):,} customers | £{cleaned['Revenue'].sum():,.2f} observed sales")
+    print(f"Holdout: {start.date()} through {(end - pd.Timedelta(days=1)).date()} (inclusive)")
+    for name in ("cleaning_audit", "segment_summary", "segment_summary_log", "model_diagnostics", "vip_sensitivity", "holdout_summary"):
+        print(f"\n{name}\n{output_tables[name].to_csv(index=False, float_format='%.6f')}")
 
 
 def main():
-    prepare_folders()
-    download_dataset()
-    raw_data = load_raw_data()
-    cleaned_data = clean_data(raw_data)
-    create_eda_charts(cleaned_data)
-    _, segment_summary = build_rfm_segments(cleaned_data)
-    write_business_report(cleaned_data, segment_summary)
-    write_executive_summary(cleaned_data, segment_summary)
-
-    print("Analysis complete.")
-    print(f"Cleaned data saved to: {CLEANED_PATH}")
-    print(f"Figures saved to: {FIGURES_DIR}")
-    print(f"Business report saved to: {REPORTS_DIR / 'business_report.md'}")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--input", type=Path, default=DEFAULT_INPUT, help="Path to an Online Retail workbook.")
+    parser.add_argument("--output-root", type=Path, default=PROJECT_ROOT, help="Directory for generated outputs.")
+    args = parser.parse_args()
+    run(args.input.resolve(), args.output_root.resolve())
 
 
 if __name__ == "__main__":
     main()
+
